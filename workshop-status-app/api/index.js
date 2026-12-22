@@ -496,7 +496,20 @@ app.post('/api/capacity', requireAuth, async (req, res) => {
 
 // ─── API: toggle a machine's online state ─────────────────────────────────
 // DTF machines live in the dtfcapacity namespace, UV machines in uvcapacity.
-const VALID_MACHINES = ['A', 'B', 'C', 'D'];
+const DTF_M_PER_HOUR = { A: 25, B: 25, C: 30, D: 30 };
+const VALID_MACHINES = Object.keys(DTF_M_PER_HOUR);
+
+// Metres the online DTF machines can still print this shift (09:00-17:00 London,
+// Mon-Fri). Outside the shift new work waits for the next one, so it's a full day.
+function dtfCapacityLeft(onlineMachines, now = new Date()) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/London', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(now).map(x => [x.type, x.value]));
+  const hour = Number(p.hour) + Number(p.minute) / 60;
+  const midShift = !['Sat', 'Sun'].includes(p.weekday) && hour >= 9 && hour < 17;
+  const perHour = onlineMachines.reduce((sum, m) => sum + DTF_M_PER_HOUR[m], 0);
+  return Math.ceil(perHour * (midShift ? 17 - hour : 8));
+}
 
 // Which namespace a machine key belongs to, or null if it isn't a machine.
 function machineNamespace(machine) {
@@ -540,6 +553,8 @@ app.post('/api/machine', requireAuth, async (req, res) => {
     const data = await shopifyGraphQL(mutation, variables);
     const errors = data.data?.metafieldsSet?.userErrors || [];
     if (errors.length) return res.status(400).json({ error: 'Shopify rejected', details: errors });
+    // An offline machine takes its metres out of the day's capacity.
+    try { await recomputeAll(); } catch (e) { console.error('recompute after machine toggle failed:', e.message); }
     res.json({ ok: true, machine: M, online });
   } catch (e) {
     console.error('POST /api/machine error:', e);
@@ -1197,7 +1212,7 @@ async function readCapacitySnapshot() {
     {
       shop {
         id
-        dtfTotal: metafield(namespace: "dtfcapacity", key: "total") { value }
+        ${VALID_MACHINES.map(m => `online${m}: metafield(namespace: "dtfcapacity", key: "machine_${m.toLowerCase()}_online") { value }`).join('\n        ')}
         dtfUsed:  metafield(namespace: "dtfcapacity", key: "used")  { value }
         uvTotal:  metafield(namespace: "uvcapacity",  key: "total") { value }
         uvUsed:   metafield(namespace: "uvcapacity",  key: "used")  { value }
@@ -1208,7 +1223,7 @@ async function readCapacitySnapshot() {
   const shop = data.data?.shop || {};
   return {
     shopGid: shop.id,
-    dtfTotal: Number(shop.dtfTotal?.value || 0),
+    dtfTotal: dtfCapacityLeft(VALID_MACHINES.filter(m => shop[`online${m}`]?.value === 'true')),
     dtfUsed: Number(shop.dtfUsed?.value || 0),
     uvTotal: Number(shop.uvTotal?.value || 0),
     uvUsed: Number(shop.uvUsed?.value || 0),
@@ -1247,6 +1262,9 @@ async function recomputeAll() {
   const safe = (v) => String(Number.isFinite(Number(v)) ? Math.max(0, round2(v)) : 0);
 
   const metafields = [
+    // shortcut: only refreshed by order webhooks, add a cron if quiet spells leave it stale
+    { ownerId: snap.shopGid, namespace: 'dtfcapacity', key: 'total',
+      type: 'number_decimal', value: safe(snap.dtfTotal) },
     { ownerId: snap.shopGid, namespace: 'dtfcapacity', key: 'used',
       type: 'number_decimal', value: safe(scan.dtfMeters) },
     { ownerId: snap.shopGid, namespace: 'workshop_status', key: 'dtf_updated',
@@ -1272,7 +1290,7 @@ async function recomputeAll() {
       type: 'single_line_text_field', value: dtfStatus,
     });
   } else {
-    console.warn('recomputeAll: dtfcapacity.total is 0/unset — leaving workshop_status.dtf unchanged');
+    console.warn('recomputeAll: no DTF machine is online — leaving workshop_status.dtf unchanged');
   }
 
   const uvStatus = queueToStatus(scan.uvMeters, snap.uvTotal);
