@@ -497,13 +497,15 @@ const VALID_MACHINES = ['A', 'B', 'C', 'D'];
 const M_PER_HOUR = { A: 25, B: 25, C: 30, D: 30, UV: 9 };
 
 // Metres the online machines can still print this shift (09:00-17:00 London,
-// Mon-Fri). Outside the shift new work waits for the next one, so it's a full day.
-function capacityLeft(onlineMachines, now = new Date()) {
+// Mon-Fri, except closedDays). Outside the shift new work waits for the next one,
+// so it's a full day. closedDays: "2026-12-25,2026-12-28", shared with the theme.
+function capacityLeft(onlineMachines, closedDays = '', now = new Date()) {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Europe/London', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    timeZone: 'Europe/London', weekday: 'short', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   }).formatToParts(now).map(x => [x.type, x.value]));
   const hour = Number(p.hour) + Number(p.minute) / 60;
-  const midShift = !['Sat', 'Sun'].includes(p.weekday) && hour >= 9 && hour < 17;
+  const closed = ['Sat', 'Sun'].includes(p.weekday) || closedDays.includes(`${p.year}-${p.month}-${p.day}`);
+  const midShift = !closed && hour >= 9 && hour < 17;
   const perHour = onlineMachines.reduce((sum, m) => sum + M_PER_HOUR[m], 0);
   return Math.ceil(perHour * (midShift ? 17 - hour : 8));
 }
@@ -1213,6 +1215,7 @@ async function readCapacitySnapshot() {
         dtfUsed:  metafield(namespace: "dtfcapacity", key: "used")  { value }
         uvUsed:   metafield(namespace: "uvcapacity",  key: "used")  { value }
         uvStatus: metafield(namespace: "workshop_status", key: "uv_dtf") { value }
+        closedDays: metafield(namespace: "workshop_status", key: "closed_days") { value }
       }
     }
   `);
@@ -1220,9 +1223,9 @@ async function readCapacitySnapshot() {
   const isOnline = m => shop[`online${m}`]?.value === 'true';
   return {
     shopGid: shop.id,
-    dtfTotal: capacityLeft(VALID_MACHINES.filter(isOnline)),
+    dtfTotal: capacityLeft(VALID_MACHINES.filter(isOnline), shop.closedDays?.value),
     dtfUsed: Number(shop.dtfUsed?.value || 0),
-    uvTotal: capacityLeft(UV_MACHINES.filter(isOnline)),
+    uvTotal: capacityLeft(UV_MACHINES.filter(isOnline), shop.closedDays?.value),
     uvUsed: Number(shop.uvUsed?.value || 0),
     uvStatus: (shop.uvStatus?.value || '').toLowerCase(),
   };
