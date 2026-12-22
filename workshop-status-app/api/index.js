@@ -69,12 +69,9 @@ const DTF_TILED_UPPER = Object.fromEntries(
 const UV_FILM_WIDTH_CM = 59;
 
 // One UV printer today. Everything downstream is derived from this list, so
-// adding 'UV2' here is the only change needed to show a second machine —
+// adding 'UV2' here and to M_PER_HOUR is all a second machine needs —
 // never hardcode the machine keys again (that is what froze the DTF queues
 // when Machine D was added).
-// The daily capacity itself lives in the uvcapacity.total shop metafield
-// (seeded at 72 m = 9 m/hour x an 8-hour shift) so it can be changed from the
-// dashboard without a deploy.
 const UV_MACHINES = ['UV'];
 
 const HTML_TEMPLATE = fs.readFileSync(
@@ -496,18 +493,18 @@ app.post('/api/capacity', requireAuth, async (req, res) => {
 
 // ─── API: toggle a machine's online state ─────────────────────────────────
 // DTF machines live in the dtfcapacity namespace, UV machines in uvcapacity.
-const DTF_M_PER_HOUR = { A: 25, B: 25, C: 30, D: 30 };
-const VALID_MACHINES = Object.keys(DTF_M_PER_HOUR);
+const VALID_MACHINES = ['A', 'B', 'C', 'D'];
+const M_PER_HOUR = { A: 25, B: 25, C: 30, D: 30, UV: 9 };
 
-// Metres the online DTF machines can still print this shift (09:00-17:00 London,
+// Metres the online machines can still print this shift (09:00-17:00 London,
 // Mon-Fri). Outside the shift new work waits for the next one, so it's a full day.
-function dtfCapacityLeft(onlineMachines, now = new Date()) {
+function capacityLeft(onlineMachines, now = new Date()) {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Europe/London', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   }).formatToParts(now).map(x => [x.type, x.value]));
   const hour = Number(p.hour) + Number(p.minute) / 60;
   const midShift = !['Sat', 'Sun'].includes(p.weekday) && hour >= 9 && hour < 17;
-  const perHour = onlineMachines.reduce((sum, m) => sum + DTF_M_PER_HOUR[m], 0);
+  const perHour = onlineMachines.reduce((sum, m) => sum + M_PER_HOUR[m], 0);
   return Math.ceil(perHour * (midShift ? 17 - hour : 8));
 }
 
@@ -1212,20 +1209,20 @@ async function readCapacitySnapshot() {
     {
       shop {
         id
-        ${VALID_MACHINES.map(m => `online${m}: metafield(namespace: "dtfcapacity", key: "machine_${m.toLowerCase()}_online") { value }`).join('\n        ')}
+        ${[...VALID_MACHINES, ...UV_MACHINES].map(m => `online${m}: metafield(namespace: "${machineNamespace(m)}", key: "machine_${m.toLowerCase()}_online") { value }`).join('\n        ')}
         dtfUsed:  metafield(namespace: "dtfcapacity", key: "used")  { value }
-        uvTotal:  metafield(namespace: "uvcapacity",  key: "total") { value }
         uvUsed:   metafield(namespace: "uvcapacity",  key: "used")  { value }
         uvStatus: metafield(namespace: "workshop_status", key: "uv_dtf") { value }
       }
     }
   `);
   const shop = data.data?.shop || {};
+  const isOnline = m => shop[`online${m}`]?.value === 'true';
   return {
     shopGid: shop.id,
-    dtfTotal: dtfCapacityLeft(VALID_MACHINES.filter(m => shop[`online${m}`]?.value === 'true')),
+    dtfTotal: capacityLeft(VALID_MACHINES.filter(isOnline)),
     dtfUsed: Number(shop.dtfUsed?.value || 0),
-    uvTotal: Number(shop.uvTotal?.value || 0),
+    uvTotal: capacityLeft(UV_MACHINES.filter(isOnline)),
     uvUsed: Number(shop.uvUsed?.value || 0),
     uvStatus: (shop.uvStatus?.value || '').toLowerCase(),
   };
@@ -1265,6 +1262,8 @@ async function recomputeAll() {
     // shortcut: only refreshed by order webhooks, add a cron if quiet spells leave it stale
     { ownerId: snap.shopGid, namespace: 'dtfcapacity', key: 'total',
       type: 'number_decimal', value: safe(snap.dtfTotal) },
+    { ownerId: snap.shopGid, namespace: 'uvcapacity', key: 'total',
+      type: 'number_decimal', value: safe(snap.uvTotal) },
     { ownerId: snap.shopGid, namespace: 'dtfcapacity', key: 'used',
       type: 'number_decimal', value: safe(scan.dtfMeters) },
     { ownerId: snap.shopGid, namespace: 'workshop_status', key: 'dtf_updated',
@@ -1301,7 +1300,7 @@ async function recomputeAll() {
       type: 'single_line_text_field', value: uvStatus,
     });
   } else {
-    console.warn('recomputeAll: uvcapacity.total is 0/unset — leaving workshop_status.uv_dtf unchanged');
+    console.warn('recomputeAll: UV printer is offline — leaving workshop_status.uv_dtf unchanged');
   }
   // Only move the UV timestamp when UV actually moved, so a DTF-only order
   // doesn't make the storefront claim the UV department just updated.
